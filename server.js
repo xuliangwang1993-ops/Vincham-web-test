@@ -1,6 +1,7 @@
 const http = require('http')
 const fs = require('fs')
 const path = require('path')
+const crypto = require('crypto')
 
 const PORT = process.env.PORT || 10000
 const HUB_URL = (process.env.GATE_HUB_URL || 'https://omb.x-connect.ai/gatehub').replace(/\/+$/, '')
@@ -41,7 +42,19 @@ function readRaw(req, maxBytes = 12 * 1024 * 1024) {
   })
 }
 
+function hasTranscribeAuth(req) {
+  const expected = (process.env.TRANSCRIBE_TOKEN || process.env.GATE_HUB_TOKEN || '').trim()
+  if (!expected) return false
+  const auth = String(req.headers.authorization || '')
+  if (!auth.startsWith('Bearer ')) return false
+  const provided = auth.slice(7).trim()
+  const a = Buffer.from(provided)
+  const b = Buffer.from(expected)
+  return a.length === b.length && crypto.timingSafeEqual(a, b)
+}
+
 async function proxyAudio(req, res) {
+  if (!hasTranscribeAuth(req)) return sendJson(res, 401, {ok: false, error: 'unauthorized'})
   const target = process.env.OMB_AUDIO_URL
   const token = process.env.OMB_AUDIO_TOKEN
   if (!target || !token) return sendJson(res, 502, {error: 'audio proxy is not configured'})
