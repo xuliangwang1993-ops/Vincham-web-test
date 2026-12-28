@@ -1,63 +1,81 @@
 const assert = require('assert')
+const http = require('http')
 const {spawn} = require('child_process')
 
-const port = 18993
-const base = `http://127.0.0.1:${port}`
-const child = spawn(process.execPath, ['server.js'], {
-  cwd: __dirname,
-  env: {...process.env, PORT: String(port)},
-  stdio: ['ignore', 'inherit', 'inherit'],
+const mockPort = 18994
+const uiPort = 18993
+const token = 'test-hub-secret-token'
+const seenAuth = []
+
+const mockHub = http.createServer((req, res) => {
+  const chunks = []
+  req.on('data', c => chunks.push(c))
+  req.on('end', () => {
+    const raw = Buffer.concat(chunks).toString('utf8')
+    const body = raw ? JSON.parse(raw) : {}
+    if (req.method !== 'GET') seenAuth.push(req.headers['authorization'] || '')
+    const send = (code, obj) => {
+      res.writeHead(code, {'content-type': 'application/json'})
+      res.end(JSON.stringify(obj))
+    }
+    if (req.url === '/healthz') return send(200, {ok: true, service: 'vincham-gate-hub', apps: 2, online: 2})
+    if (req.url.startsWith('/api/catalog')) return send(200, {ok: true, count: 1, services: [{id: 'openminis-skills', name: 'OpenMinis Skills', kind: 'mcp', summary: 'skills', url: 'https://omb.x-connect.ai/ommcp/mcp', connected: false}]})
+    if (req.url === '/api/apps') return send(200, {ok: true, count: 1, online_count: 1, apps: [{id: 'true-spectral', name: 'True Spectral', kind: 'app', status: 'connected', online: true, mic_capable: true, pages: [{name: '增强', url: 'https://levo.technology/truespectral/#enhance'}], tool_count: 0, last_heartbeat: '2026-12-29T00:00:00Z'}]})
+    if (req.url === '/api/connect') return send(200, {ok: true, message: '已连接', app: {id: body.catalog_id || 'custom', status: 'connected'}})
+    if (req.url === '/api/bridge/call') return send(200, {ok: true, app_id: body.app_id, tool: body.tool, result: {content: [{type: 'text', text: 'ok'}]}})
+    if (req.url === '/api/voice/resolve') return send(200, {ok: true, action: 'navigate', url: 'https://levo.technology/truespectral/#enhance', message: '跳转到 True Spectral · 增强'})
+    if (req.url === '/api/mic') return send(200, {ok: true, holder: {id: 'vincham', name: 'Vin-Cham'}, candidates: [{id: 'true-spectral', name: 'True Spectral'}]})
+    if (req.url === '/api/mic/reclaim') return send(200, {ok: true, holder: {id: 'vincham', name: 'Vin-Cham'}, candidates: [{id: 'true-spectral', name: 'True Spectral'}]})
+    if (req.url === '/api/mic/assign') return send(200, {ok: true, holder: {id: body.app_id, name: 'True Spectral'}, candidates: [{id: 'true-spectral', name: 'True Spectral'}]})
+    return send(404, {ok: false, error: 'not_found'})
+  })
 })
 
-function fail(message) {
-  console.error(message)
-  child.kill()
-  process.exit(1)
-}
-
-async function waitReady() {
-  for (let i = 0; i < 40; i++) {
-    try {
-      if ((await fetch(base + '/healthz')).ok) return
-    } catch {}
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  fail('server did not start')
-}
-
 async function main() {
-  await waitReady()
-  const catalog = await (await fetch(base + '/api/catalog')).json()
-  assert.ok(catalog.count >= 30)
-  assert.strictEqual(catalog.source, '参考目录')
-  const categories = new Set(catalog.services.map((service) => service.category))
-  for (const name of ['生产力', '开发', '浏览器', '数据库', '通信', '内容', '自动化']) assert.ok(categories.has(name), name)
-  const raw = JSON.stringify(catalog)
-  assert.ok(!/unavailable|connected|127\.0\.0\.1|Bearer |cookie/i.test(raw))
-  const slack = await (await fetch(base + '/api/catalog?q=slack&category=' + encodeURIComponent('通信'))).json()
-  assert.ok(slack.services.some((service) => service.id === 'slack'))
-  const bare = await (await fetch(base + '/api/bridge/configure', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'slack'})})).json()
-  assert.strictEqual(bare.message, '需要配置')
-  assert.strictEqual(bare.config_status, 'requires_user_config')
-  const armed = await (await fetch(base + '/api/bridge/configure', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({id: 'slack', configured: true, label: '本地已准备'})})).json()
-  assert.strictEqual(armed.config_status, 'pending_setup')
-  const registered = await (await fetch(base + '/api/apps', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'notes', name: '笔记', url: 'https://vincham-web-test.onrender.com/app/notes', mic: true, authorized: true})})).json()
-  assert.strictEqual(registered.ok, true)
-  const denied = await (await fetch(base + '/api/apps', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'x', name: 'x', url: 'https://example.com', authorized: false})})).json()
-  assert.strictEqual(denied.ok, false)
-  const jump = await (await fetch(base + '/api/jump', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'notes', voice_session_id: 'voice-browser'})})).json()
-  assert.strictEqual(jump.ok, true)
-  const opened = await (await fetch(base + '/api/events', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({event: 'APP_OPENED', ticket: jump.ticket})})).json()
-  assert.strictEqual(opened.event, 'APP_OPENED')
-  const mic = await (await fetch(base + '/api/mic/request', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'notes', voice_session_id: 'voice-browser'})})).json()
-  assert.strictEqual(mic.ok, true)
-  const released = await (await fetch(base + '/api/mic/release', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'notes'})})).json()
-  assert.strictEqual(released.ok, true)
-  assert.strictEqual((await (await fetch(base + '/api/mic')).json()).mic, null)
-  const page = await (await fetch(base + '/')).text()
-  assert.ok(page.includes('桥接') && page.includes('语音跳转') && page.includes('麦克风分配') && page.includes('配置/启用'))
-  console.log('ok', catalog.count)
-  child.kill()
+  await new Promise(resolve => mockHub.listen(mockPort, '127.0.0.1', resolve))
+  const child = spawn(process.execPath, ['server.js'], {
+    cwd: __dirname,
+    env: {...process.env, PORT: String(uiPort), GATE_HUB_URL: 'http://127.0.0.1:' + mockPort, GATE_HUB_TOKEN: token},
+    stdio: ['ignore', 'inherit', 'inherit'],
+  })
+  const base = 'http://127.0.0.1:' + uiPort
+  try {
+    for (let i = 0; i < 40; i++) {
+      try { if ((await fetch(base + '/healthz')).ok) break } catch {}
+      await new Promise(r => setTimeout(r, 100))
+    }
+    const h = await (await fetch(base + '/healthz')).json()
+    assert.strictEqual(h.ok, true)
+    assert.strictEqual(h.hub_ok, true)
+
+    // Source files must not be served publicly
+    assert.strictEqual((await fetch(base + '/server.js')).status, 404)
+    assert.strictEqual((await fetch(base + '/package.json')).status, 404)
+
+    // Panel must have only the three sections + mic strip and none of the removed controls
+    const html = await (await fetch(base + '/')).text()
+    for (const must of ['可连接', '自定义连接', '已连接', '当前持麦', '语音指令']) assert.ok(html.includes(must), 'missing ' + must)
+    for (const gone of ['SoundTitle ↗', 'Browser test', '配置/启用', '回传 APP_OPENED', 'demo-result', 'id="control"', 'id="port"', 'id="settings"']) {
+      assert.ok(!html.includes(gone), 'should be removed: ' + gone)
+    }
+
+    // Proxy calls inject bearer token
+    const cat = await (await fetch(base + '/api/catalog')).json()
+    assert.strictEqual(cat.ok, true)
+    const conn = await (await fetch(base + '/api/connect', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({catalog_id: 'openminis-skills'})})).json()
+    assert.strictEqual(conn.ok, true)
+    const br = await (await fetch(base + '/api/bridge/call', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'openminis-skills', tool: 'list_skills', arguments: {}})})).json()
+    assert.strictEqual(br.ok, true)
+    const nav = await (await fetch(base + '/api/voice/resolve', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({text: '去 True Spectral 的增强页'})})).json()
+    assert.strictEqual(nav.action, 'navigate')
+    const mic = await (await fetch(base + '/api/mic/assign', {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({app_id: 'true-spectral'})})).json()
+    assert.strictEqual(mic.holder.id, 'true-spectral')
+    assert.ok(seenAuth.length >= 4 && seenAuth.every(a => a === 'Bearer ' + token), 'bearer token not forwarded')
+    console.log('ok gate_ui_tests_passed')
+  } finally {
+    child.kill()
+    mockHub.close()
+  }
 }
 
-main().catch((error) => fail(error.stack || String(error)))
+main().catch(err => { console.error(err); process.exit(1) })
